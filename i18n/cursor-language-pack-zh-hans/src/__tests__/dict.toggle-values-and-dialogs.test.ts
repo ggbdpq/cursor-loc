@@ -10,6 +10,7 @@
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
 
 const bundlePath = join(process.cwd(), 'generated', 'replacements.bundle.json');
 const bundle = JSON.parse(readFileSync(bundlePath, 'utf8'));
@@ -18,6 +19,18 @@ const entries = bundle.replacements as Array<{
   changeText: string;
   searchType: string;
 }>;
+
+// 穷举每次补译新增的原文。00c906a 明确撤销了三条易撞翻的开关值。
+it.each(['0c1bae3', 'b92a952', 'c9a1032', '3488d41', 'cc332c6', 'b8a83e7', '126861e'])(
+  '%s 新增的每条原文仍在发布词典中（排除已撤销项）', revision => {
+    const diff = execFileSync('git', ['show', '--format=', '-U0', revision, '--', '*.i18n.json'], {
+      encoding: 'utf8', cwd: join(process.cwd(), '../..'),
+    });
+    const keys = Array.from(diff.matchAll(/^\+\s*"originalText": (".*"),/gm), match => JSON.parse(match[1]));
+    const published = new Set(entries.map(entry => entry.originalText));
+    expect(keys.length).toBeGreaterThan(0);
+    expect(keys.filter(key => !/^(On|Off|on)$/.test(key) && !published.has(key))).toEqual([]);
+  });
 
 describe('词典:单词级 toggle 词条', () => {
   it.each(['on', 'On', 'off', 'Off'])('不再含 exact 词条 "%s"', (word) => {

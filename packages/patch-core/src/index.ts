@@ -26,6 +26,7 @@ export interface PatchOperationResult {
   error?: string;
   versionMismatch?: { tested: string; current: string };
   patchInstalled?: boolean;
+  patchPartial?: boolean;
   /** 安装目录补丁词条数与当前 bundle 不一致，或缺少元数据（旧版补丁）。 */
   patchStale?: boolean;
   /** 目标 Cursor 实例的版本号（apply/status 可用时返回）。 */
@@ -94,10 +95,6 @@ export async function applyPatch(options: ApplyPatchOptions): Promise<PatchOpera
     }
 
     const translator = createTranslator(installPath, loadInterceptorMain());
-    if (!translator.isSupported(process.platform)) {
-      return { ok: false, lines: [`不支持的平台: ${process.platform}`] };
-    }
-
     translator.install(options.replacements, version);
     lines.push('');
     lines.push(`写入路径: ${root}`);
@@ -134,7 +131,7 @@ export async function revertPatch(installRoot?: string): Promise<PatchOperationR
  */
 export async function getPatchStatus(
   installRoot: string | undefined,
-  replacementCount: number,
+  rules: number | readonly Replacement[],
   testedVersion?: string,
 ): Promise<PatchOperationResult> {
   try {
@@ -142,6 +139,7 @@ export async function getPatchStatus(
     const root = getAppRoot(installPath);
     const version = readCursorVersion(root);
     const translator = createTranslator(installPath, loadInterceptorMain());
+    const replacementCount = typeof rules === 'number' ? rules : rules.length;
     const patchStatus = translator.getStatus();
 
     const installed =
@@ -176,12 +174,12 @@ export async function getPatchStatus(
     }
 
     if (installed) {
-      const hasInject = translator.translatedFileHasInjectScript();
-      lines.push(`  - DOM 注入脚本: ${hasInject ? '已嵌入' : '缺失（补丁无效）'}`);
+      const hasInject = translator.translatedFileHasInjectScript(typeof rules === 'number' ? undefined : rules);
+      lines.push(`  - DOM 注入脚本: ${hasInject ? '已嵌入' : '缺失或版本不符'}`);
       if (!hasInject) {
         patchStale = true;
         lines.push('');
-        lines.push('警告: 翻译副本未包含注入脚本，请重新 apply。');
+        lines.push('警告: 翻译副本或拦截器与当前版本不符，请重新 apply。');
       }
 
       if (installedMeta) {
@@ -193,7 +191,7 @@ export async function getPatchStatus(
           installedMeta.cursorVersion !== version
         ) {
           lines.push(
-            `警告: 补丁为 Cursor ${installedMeta.cursorVersion} 所打，当前 ${version}，启动时将自动重新应用。`,
+            `警告: 补丁为 Cursor ${installedMeta.cursorVersion} 所打，当前 ${version}，请手动重新应用。`,
           );
           patchStale = true;
         }
@@ -219,12 +217,14 @@ export async function getPatchStatus(
       versionMismatch = { tested: testedVersion, current: version };
     }
 
-    if (!installed && patchStatus.translatedFileExists) {
+    const patchPartial = !installed && (patchStatus.interceptorExists || patchStatus.packageJsonPatched ||
+      patchStatus.loaderPatched || !!installedMeta || patchStatus.targetStatuses.some(t => t.translatedFileExists));
+    if (patchPartial) {
       lines.push('');
       lines.push('警告: 补丁文件不完整，建议先恢复英文再重新应用。');
     }
 
-    return { ok: true, lines, versionMismatch, patchInstalled: installed, patchStale, currentVersion: version };
+    return { ok: true, lines, versionMismatch, patchInstalled: installed, patchPartial, patchStale, currentVersion: version };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     return {

@@ -3,9 +3,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Replacement } from '../types.js';
-import { CursorTranslator } from './CursorTranslator.js';
-import type { PatchInstallMeta } from './CursorTranslator.js';
 import { getAppRoot } from './pathResolver.js';
+
+export interface PatchInstallMeta {
+  replacementCount: number;
+  appliedAt: string;
+  cursorVersion?: string;
+}
 
 interface PackageJson {
   main?: string;
@@ -25,15 +29,13 @@ interface WorkbenchTargetStatus {
   translatedFileExists: boolean;
 }
 
-export type { PatchInstallMeta };
-
 /**
  * workbench.js 启动入口：结构固定，但压缩变量名随版本变化
  * （3.16 为 t/m，3.17.21 为 esModule/baseUrl），须按结构匹配并捕获变量名。
  */
-const LOADER_IMPORT_RE = /await import\(new URL\(`\$\{(\w+)\}\.js`,(\w+)\)\.href\)/;
+const LOADER_IMPORT_RE = /await import\(new URL\(`\$\{([\w$]+)\}\.js`,([\w$]+)\)\.href\)/;
 const LOADER_IMPORT_TRANSLATED_RE =
-  /await import\(new URL\(`\$\{(\w+)\}_translated\.js`,(\w+)\)\.href\)/;
+  /await import\(new URL\(`\$\{([\w$]+)\}_translated\.js`,([\w$]+)\)\.href\)/;
 
 /** 由捕获的变量名构造原始 import 语句。 */
 function loaderImportOriginal(t: string, m: string): string {
@@ -58,15 +60,12 @@ function loadAsset(name: string): string {
 }
 
 /**
- * Windows 平台 Cursor 汉化补丁安装实现。
+ * 桌面端 Cursor 汉化补丁安装实现。
  *
  * 生成 `_translated` 副本并注入 DOM 翻译脚本；同时改 workbench.js 的 ESM import
  * 直接加载该副本（Cursor 3.16+ 的 `import()` 不走 `registerFileProtocol`）。
  */
-const LOADER_IMPORT_ORIGINAL = 'await import(new URL(`${t}.js`,m).href)';
-const LOADER_IMPORT_PATCHED = 'await import(new URL(`${t}_translated.js`,m).href)';
-
-export class DesktopTranslator extends CursorTranslator {
+export class DesktopTranslator {
   private appRoot: string;
   private workbenchTargets: WorkbenchTarget[];
   private saveInterceptorPath: string;
@@ -83,8 +82,7 @@ export class DesktopTranslator extends CursorTranslator {
    * @param cursorInstallPath Cursor 安装根目录。
    * @param interceptorFileContent 协议拦截器脚本内容。
    */
-  constructor(cursorInstallPath: string, interceptorFileContent: string) {
-    super(cursorInstallPath, interceptorFileContent);
+  constructor(cursorInstallPath: string, private readonly interceptorFileContent: string) {
     this.appRoot = getAppRoot(cursorInstallPath);
     this.workbenchTargets = [
       {
@@ -113,35 +111,18 @@ export class DesktopTranslator extends CursorTranslator {
   }
 
   /**
-   * @param platform 仅支持 `win32`。
-   * @returns 平台受支持时返回 true。
-   */
-  isSupported(platform: string): boolean {
-    return platform === 'win32' || platform === 'darwin';
-  }
-
-  /**
    * 检查翻译副本、拦截器与 package.json 是否处于补丁状态。
    *
    * @returns 各子项存在/已修改布尔值。
    */
   getStatus() {
-    let packageJsonPatched = false;
-    if (fs.existsSync(this.readPackageJsonPath)) {
-      try {
-        const pkg = JSON.parse(fs.readFileSync(this.readPackageJsonPath, 'utf-8')) as PackageJson;
-        packageJsonPatched = pkg.main === './out/cursorTranslatorMain.js';
-      } catch {
-        packageJsonPatched = false;
-      }
-    }
-
+    const packageJsonPatched = this.isPackageJsonPatched();
     const targetStatuses = this.workbenchTargets.map((target): WorkbenchTargetStatus => ({
       label: target.label,
       sourceExists: fs.existsSync(target.sourcePath),
       translatedFileExists: fs.existsSync(target.translatedPath),
     }));
-    const translatedFileExists = targetStatuses
+    const translatedFileExists = targetStatuses.some(target => target.sourceExists) && targetStatuses
       .filter((target) => target.sourceExists)
       .every((target) => target.translatedFileExists);
 
@@ -174,7 +155,9 @@ export class DesktopTranslator extends CursorTranslator {
   /**
    * 检查翻译副本头部是否包含 DOM 注入脚本特征。
    */
-  translatedFileHasInjectScript(): boolean {
+  translatedFileHasInjectScript(rules?: readonly Replacement[]): boolean {
+    const expected = rules && Buffer.from(this.renderInject(rules));
+    if (fs.readFileSync(this.saveInterceptorPath, 'utf8') !== this.interceptorFileContent) return false;
     const existingTargets = this.workbenchTargets.filter((target) => fs.existsSync(target.sourcePath));
     if (existingTargets.length === 0) {
       return false;
@@ -186,8 +169,14 @@ export class DesktopTranslator extends CursorTranslator {
       }
 
       try {
-        const sample = fs.readFileSync(target.translatedPath, 'utf-8').slice(0, 65536);
-        if (!sample.includes('TextTranslator')) {
+        const fd = fs.openSync(target.translatedPath, 'r');
+        const sample = Buffer.alloc(expected?.length ?? 65536);
+        try {
+          fs.readSync(fd, sample);
+        } finally {
+          fs.closeSync(fd);
+        }
+        if (expected ? !sample.equals(expected) : !sample.includes('TextTranslator')) {
           return false;
         }
       } catch {
@@ -196,6 +185,10 @@ export class DesktopTranslator extends CursorTranslator {
     }
 
     return true;
+  }
+
+  private renderInject(rules: readonly Replacement[]): string {
+    return this.injectScript.replace("'${replacementsArray}'", () => JSON.stringify(rules));
   }
 
   /**
@@ -222,10 +215,7 @@ export class DesktopTranslator extends CursorTranslator {
         throw new Error(`目标文件不存在: ${this.workbenchTargets[0]?.sourcePath}`);
       }
 
-      const injectWithData = this.injectScript.replace(
-        "'${replacementsArray}'",
-        JSON.stringify(replacements),
-      );
+      const injectWithData = this.renderInject(replacements);
 
       const parsedPath = path.parse(existingTargets[0].sourcePath);
       fs.accessSync(parsedPath.dir, fs.constants.W_OK);
@@ -244,10 +234,10 @@ export class DesktopTranslator extends CursorTranslator {
       const currentPkgRaw = fs.readFileSync(this.readPackageJsonPath);
       const currentPkg = JSON.parse(currentPkgRaw.toString('utf-8')) as PackageJson;
       const pkgPatched = currentPkg.main === './out/cursorTranslatorMain.js';
-      if (!pkgPatched && this.isBackupStale(this.backupPackageJsonPath, currentPkgRaw, false)) {
+      if (!pkgPatched && this.isBackupStale(this.backupPackageJsonPath, currentPkgRaw)) {
         fs.copyFileSync(this.readPackageJsonPath, this.backupPackageJsonPath);
       }
-      if (!currentPkg.main_original && currentPkg.main) {
+      if (!pkgPatched && currentPkg.main) {
         currentPkg.main_original = currentPkg.main;
       }
       currentPkg.main = './out/cursorTranslatorMain.js';
@@ -291,9 +281,6 @@ export class DesktopTranslator extends CursorTranslator {
       this.workbenchTargets.some((target) => fs.existsSync(target.translatedPath)) ||
       fs.existsSync(this.saveInterceptorPath) ||
       fs.existsSync(this.metaPath) ||
-      fs.existsSync(this.backupPackageJsonPath) ||
-      fs.existsSync(this.loaderBackupPath) ||
-      fs.existsSync(this.productBackupPath) ||
       this.isLoaderPatched() ||
       this.isPackageJsonPatched();
 
@@ -305,7 +292,12 @@ export class DesktopTranslator extends CursorTranslator {
     const loaderWasPatched = this.isLoaderPatched();
     const productBackupExists = fs.existsSync(this.productBackupPath);
 
-    this.restoreWorkbenchLoader();
+    // 先解除入口引用，恢复失败时仍保留被引用文件。
+    this.restorePackageJson();
+    if (loaderWasPatched) {
+      this.restoreProductChecksums(warnings);
+      this.restoreWorkbenchLoader();
+    }
 
     for (const target of this.workbenchTargets) {
       if (fs.existsSync(target.translatedPath)) {
@@ -320,9 +312,6 @@ export class DesktopTranslator extends CursorTranslator {
     if (fs.existsSync(this.metaPath)) {
       fs.unlinkSync(this.metaPath);
     }
-
-    this.restoreProductChecksums();
-    this.restorePackageJson(warnings);
 
     if (loaderWasPatched && !productBackupExists) {
       warnings.push(
@@ -347,29 +336,25 @@ export class DesktopTranslator extends CursorTranslator {
   }
 
   /** 还原 package.json main：备份优先（还原后删除备份），其次 main_original；两者皆缺时报告。 */
-  private restorePackageJson(warnings: string[]): void {
+  private restorePackageJson(): void {
+    const pkg = JSON.parse(fs.readFileSync(this.readPackageJsonPath, 'utf8')) as PackageJson;
+    if (pkg.main !== './out/cursorTranslatorMain.js') return;
     if (fs.existsSync(this.backupPackageJsonPath)) {
-      fs.copyFileSync(this.backupPackageJsonPath, this.readPackageJsonPath);
-      fs.unlinkSync(this.backupPackageJsonPath);
-      return;
+      const backup = JSON.parse(fs.readFileSync(this.backupPackageJsonPath, 'utf8'));
+      const original = { ...pkg, main: pkg.main_original ?? backup.main };
+      delete original.main_original;
+      if (backup.main && backup.main !== pkg.main && JSON.stringify(original) === JSON.stringify(backup)) {
+        fs.copyFileSync(this.backupPackageJsonPath, this.readPackageJsonPath);
+        fs.unlinkSync(this.backupPackageJsonPath);
+        return;
+      }
     }
-
-    if (!fs.existsSync(this.readPackageJsonPath)) {
-      return;
+    if (!pkg.main_original || pkg.main_original === pkg.main) {
+      throw new Error('无法确定原始 main 入口，已保留拦截器，请修复 Cursor 安装。');
     }
-
-    const packageContent = fs.readFileSync(this.readPackageJsonPath, 'utf-8');
-    const packageJson = JSON.parse(packageContent) as PackageJson;
-
-    if (packageJson.main_original) {
-      packageJson.main = packageJson.main_original;
-      delete packageJson.main_original;
-      fs.writeFileSync(this.readPackageJsonPath, JSON.stringify(packageJson, null, 2), 'utf-8');
-    } else if (packageJson.main === './out/cursorTranslatorMain.js') {
-      warnings.push(
-        '警告: package.json 缺少备份与 main_original 字段，无法确定原始 main 入口（拒绝猜测），请重装 Cursor 修复。',
-      );
-    }
+    pkg.main = pkg.main_original;
+    delete pkg.main_original;
+    fs.writeFileSync(this.readPackageJsonPath, JSON.stringify(pkg, null, 2));
   }
 
   /**
@@ -405,14 +390,14 @@ export class DesktopTranslator extends CursorTranslator {
       return;
     }
 
-    if (this.isBackupStale(this.loaderBackupPath, currentRaw, false)) {
-      fs.writeFileSync(this.loaderBackupPath, currentRaw);
-    }
-
     if (!LOADER_IMPORT_RE.test(current)) {
       throw new Error(
         '当前 Cursor 版本的 workbench.js 无法识别启动入口，请升级汉化补丁后再 apply。',
       );
+    }
+
+    if (this.isBackupStale(this.loaderBackupPath, currentRaw)) {
+      fs.writeFileSync(this.loaderBackupPath, currentRaw);
     }
 
     fs.writeFileSync(
@@ -431,14 +416,13 @@ export class DesktopTranslator extends CursorTranslator {
    *
    * @param backupPath 备份文件路径。
    * @param currentRaw 当前文件原始字节。
-   * @param patchedByUs 当前文件是否已被本补丁修改（是则备份即对应原始内容）。
    * @returns 备份缺失或内容不一致时为 true。
    */
-  private isBackupStale(backupPath: string, currentRaw: Buffer, patchedByUs: boolean): boolean {
+  private isBackupStale(backupPath: string, currentRaw: Buffer): boolean {
     if (!fs.existsSync(backupPath)) {
       return true;
     }
-    return !patchedByUs && !fs.readFileSync(backupPath).equals(currentRaw);
+    return !fs.readFileSync(backupPath).equals(currentRaw);
   }
 
   /**
@@ -467,8 +451,8 @@ export class DesktopTranslator extends CursorTranslator {
       .update(fs.readFileSync(this.loaderPath))
       .digest('base64')
       .replace(/=+$/, '');
-    const patchedByUs = product.checksums[key] === loaderHash;
-    if (this.isBackupStale(this.productBackupPath, productRaw, patchedByUs)) {
+    if (product.checksums[key] === loaderHash) return;
+    if (this.isBackupStale(this.productBackupPath, productRaw)) {
       fs.writeFileSync(this.productBackupPath, productRaw);
     }
 
@@ -477,25 +461,23 @@ export class DesktopTranslator extends CursorTranslator {
   }
 
   /** 从备份还原 product.json（撤销校验和修改）。 */
-  private restoreProductChecksums(): void {
+  private restoreProductChecksums(warnings: string[]): void {
     if (fs.existsSync(this.productBackupPath)) {
+      const current = JSON.parse(fs.readFileSync(this.productJsonPath, 'utf8'));
+      const backup = JSON.parse(fs.readFileSync(this.productBackupPath, 'utf8'));
+      const key = 'vs/code/electron-sandbox/workbench/workbench.js';
+      if (current.checksums && backup.checksums?.[key]) current.checksums[key] = backup.checksums[key];
+      if (JSON.stringify(current) !== JSON.stringify(backup)) {
+        warnings.push('警告: product.json 与备份不匹配，已保留当前文件，请检查启动器校验和。');
+        return;
+      }
       fs.copyFileSync(this.productBackupPath, this.productJsonPath);
       fs.unlinkSync(this.productBackupPath);
     }
   }
 
-  /** 从备份还原 workbench.js。 */
+  /** 只撤销入口重写，保留升级后的其他内容。 */
   private restoreWorkbenchLoader(): void {
-    if (fs.existsSync(this.loaderBackupPath)) {
-      fs.copyFileSync(this.loaderBackupPath, this.loaderPath);
-      fs.unlinkSync(this.loaderBackupPath);
-      return;
-    }
-
-    if (!fs.existsSync(this.loaderPath)) {
-      return;
-    }
-
     const current = fs.readFileSync(this.loaderPath, 'utf-8');
     if (LOADER_IMPORT_TRANSLATED_RE.test(current)) {
       fs.writeFileSync(
@@ -503,6 +485,7 @@ export class DesktopTranslator extends CursorTranslator {
         current.replace(LOADER_IMPORT_TRANSLATED_RE, (_s, t, m) => loaderImportOriginal(t, m)),
         'utf8',
       );
+      if (fs.existsSync(this.loaderBackupPath)) fs.unlinkSync(this.loaderBackupPath);
     }
   }
 }
@@ -512,13 +495,13 @@ export class DesktopTranslator extends CursorTranslator {
  *
  * @param installPath Cursor 安装根目录。
  * @param interceptorContent 协议拦截器脚本。
- * @returns 平台对应的 `CursorTranslator` 实现。
+ * @returns 桌面端补丁安装器。
  * @throws 非 Windows 平台。
  */
 export function createTranslator(
   installPath: string,
   interceptorContent: string,
-): CursorTranslator {
+): DesktopTranslator {
   if (process.platform === 'win32' || process.platform === 'darwin') {
     return new DesktopTranslator(installPath, interceptorContent);
   }

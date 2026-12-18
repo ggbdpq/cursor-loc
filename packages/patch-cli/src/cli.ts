@@ -84,7 +84,7 @@ program
     const bundle = loadBundle();
     const result = await getPatchStatus(
       opts.appRoot,
-      bundle.replacements.length,
+      bundle.replacements,
       bundle.meta?.testedCursorVersion,
     );
     console.log('Cursor 汉化补丁状态');

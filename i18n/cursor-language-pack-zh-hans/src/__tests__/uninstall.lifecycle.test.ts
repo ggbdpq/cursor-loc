@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ExtensionContext } from 'vscode';
+import fc from 'fast-check';
 
 const state = vi.hoisted(() => ({
   disposed: false,
@@ -37,7 +38,6 @@ vi.mock('../restartCursor.js', () => ({ scheduleRestartOnQuit: state.schedule })
 
 describe('卸载清理生命周期', () => {
   beforeEach(() => {
-    vi.resetModules();
     vi.clearAllMocks();
     state.disposed = false;
     state.manifest = '[]';
@@ -47,6 +47,7 @@ describe('卸载清理生命周期', () => {
   });
 
   async function activate() {
+    vi.resetModules();
     const extension = await import('../extension.js');
     extension.activate({ subscriptions: [], extensionMode: 2,
       globalState: { get: () => false, update: async () => undefined },
@@ -62,22 +63,30 @@ describe('卸载清理生命周期', () => {
     expect(state.quit).toHaveBeenCalledWith('workbench.action.quit');
   });
 
-  it('卸载不触发 deactivate 时仍还原并重启，重复事件只执行一次', async () => {
-    await activate();
-    expect(state.changed).toBeTypeOf('function');
-    state.changed!();
-    state.changed!();
-    await vi.waitFor(() => expect(state.quit).toHaveBeenCalled());
-    expect(state.revert).toHaveBeenCalledTimes(1);
+  it('237051c：卸载通知风暴与 deactivate 交错时只还原并调度一次', async () => {
+    await fc.assert(fc.asyncProperty(fc.integer({ min: 1, max: 32 }), fc.boolean(), async (count, exit) => {
+      vi.clearAllMocks();
+      const extension = await activate();
+      for (let i = 0; i < count; i++) state.changed!();
+      if (exit) await extension.deactivate();
+      await vi.waitFor(() => expect(state.quit).toHaveBeenCalled(), { interval: 5 });
+      expect(state.revert).toHaveBeenCalledTimes(1);
+      expect(state.schedule).toHaveBeenCalledTimes(1);
+      expect(state.quit).toHaveBeenCalledTimes(1);
+    }), { numRuns: 12 });
   });
 
-  it('扩展仍安装时不还原、不调度、不退出', async () => {
-    const extension = await activate();
-    state.manifest = '[{"identifier":{"id":"ggbdpq.cursor-language-pack-zh-hans"}}]';
-    await extension.deactivate();
-    expect(state.revert).not.toHaveBeenCalled();
-    expect(state.schedule).not.toHaveBeenCalled();
-    expect(state.quit).not.toHaveBeenCalled();
+  it('680f92b：仍安装时任意次数的清单变更和正常退出都不还原或重启', async () => {
+    await fc.assert(fc.asyncProperty(fc.nat(8), fc.boolean(), async (count, upper) => {
+      const extension = await activate();
+      const id = 'ggbdpq.cursor-language-pack-zh-hans';
+      state.manifest = JSON.stringify([{ identifier: { id: upper ? id.toUpperCase() : id } }]);
+      for (let i = 0; i < count; i++) state.changed!();
+      await extension.deactivate();
+      expect(state.revert).not.toHaveBeenCalled();
+      expect(state.schedule).not.toHaveBeenCalled();
+      expect(state.quit).not.toHaveBeenCalled();
+    }), { numRuns: 12 });
   });
 
   it('调度失败仍还原，但不请求退出', async () => {
@@ -92,6 +101,7 @@ describe('卸载清理生命周期', () => {
     const extension = await activate();
     state.revert.mockResolvedValue({ ok: false, lines: ['denied'] });
     await extension.deactivate();
+    expect(state.schedule).not.toHaveBeenCalled();
     expect(state.quit).not.toHaveBeenCalled();
   });
 

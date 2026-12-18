@@ -119,7 +119,7 @@ function loadModule(relPath) {
 function main() {
   if (!fs.existsSync(translationsDir)) {
     console.error(`错误: 未找到 ${translationsDir}`);
-    console.error('请先运行 node tools/migrate-locales-ts-to-json.mjs');
+    console.error('请检查 translations 目录中的 .i18n.json 文件');
     process.exit(1);
   }
 

@@ -6,7 +6,7 @@
  * 增量引擎（只翻译变更节点 + O(1) exact 词典 + 零轮询）。
  *
  * 补丁只在用户手动执行「应用界面汉化」时写入 Cursor 安装目录；
- * 启动自愈与安装引导已移除，扩展激活时不修改任何安装目录文件。
+ * 启动时只询问一次，扩展激活时不修改任何安装目录文件。
  * 其他职责：恢复英文（revert）、状态查看（status）、环境诊断（doctor）、
  * 卸载扩展时自动清理残留补丁。
  */
@@ -197,14 +197,14 @@ async function handleStatus(silent = false): Promise<void> {
 
   if (result.patchStale) {
     void vscode.window.showWarningMessage(
-      '检测到旧版残留补丁（含拖慢编辑器的 DOM 翻译扫描器）。请执行「Cursor 中文：恢复英文界面」清理。',
+      '检测到补丁版本或词典不匹配，请重新应用汉化。',
     );
   } else if (!result.ok) {
     if (!silent) {
       void vscode.window.showErrorMessage(result.error ?? '查询失败，详见输出面板。');
     }
   } else if (!silent) {
-    const state = result.patchInstalled ? '检测到残留补丁' : '无残留';
+    const state = result.patchInstalled || result.patchPartial ? '检测到残留补丁' : '无残留';
     void vscode.window.showInformationMessage(`专有界面补丁状态：${state}。详情见输出面板。`);
   }
 }
@@ -227,7 +227,7 @@ async function runStartupSetup(context: vscode.ExtensionContext): Promise<void> 
     }
 
     const status = await runStatus(getEffectiveInstallRoot()).catch(() => undefined);
-    if (!status?.ok || status.patchInstalled) {
+    if (!status?.ok || status.patchInstalled || status.patchPartial) {
       return;
     }
 
@@ -262,7 +262,7 @@ async function runStartupSetup(context: vscode.ExtensionContext): Promise<void> 
 /**
  * 扩展激活：注册输出通道与四条命令，并异步执行一次性安装引导。
  *
- * 不再执行任何启动自愈或引导（0.0.9 起不写安装目录）；
+ * 启动时不自动写入安装目录；
  * 仅清除冷重启标记，保证此后卸载扩展时清理逻辑可正常执行。
  *
  * @param context VS Code 扩展上下文
@@ -317,24 +317,26 @@ export function isExtensionUninstalled(manifestPath?: string, obsoletePath?: str
   const manifest = manifestPath ?? path.join(extDir, 'extensions.json');
   const obsolete = obsoletePath ?? path.join(extDir, '.obsolete');
 
-  let manifestReadable = false;
+  let version = extensionContext?.extension?.packageJSON?.version as string | undefined;
   try {
     const entries = JSON.parse(fs.readFileSync(manifest, 'utf-8')) as Array<{
       identifier?: { id?: string };
+      version?: string;
     }>;
-    manifestReadable = true;
-    if (!entries.some((entry) => entry.identifier?.id?.toLowerCase() === id)) {
-      return true;
-    }
+    const current = entries.find(entry => entry.identifier?.id?.toLowerCase() === id);
+    if (!current) return true;
+    version = current.version ?? version;
   } catch {
     // 清单缺失或损坏，交给 .obsolete 判定
   }
 
   try {
     const obsoleteMap = JSON.parse(fs.readFileSync(obsolete, 'utf-8')) as Record<string, unknown>;
-    if (Object.keys(obsoleteMap).some((key) => key.toLowerCase().startsWith(id))) {
-      return true;
-    }
+    return Object.entries(obsoleteMap).some(([key, flag]) => {
+      if (flag !== true || !key.toLowerCase().startsWith(id + '-')) return false;
+      const suffix = key.slice(id.length + 1);
+      return version ? suffix === version || suffix.startsWith(version + '-') : /^\d+\.\d+\.\d+/.test(suffix);
+    });
   } catch {
     // 无 .obsolete 标记
   }
@@ -390,6 +392,10 @@ async function cleanupAfterUninstall(): Promise<void> {
     uninstallTrace('status.end', { installed });
     if (!installed) return;
 
+    uninstallTrace('revert.begin');
+    const result = await runRevert(installRoot);
+    uninstallTrace('revert.end', result);
+    if (!result.ok) return;
     uninstallTrace('schedule.begin');
     let scheduled = false;
     try {
@@ -398,10 +404,7 @@ async function cleanupAfterUninstall(): Promise<void> {
       uninstallTrace('schedule.error', error);
     }
     uninstallTrace('schedule.end', { scheduled });
-    uninstallTrace('revert.begin');
-    const result = await runRevert(installRoot);
-    uninstallTrace('revert.end', result);
-    if (!result.ok || !scheduled) return;
+    if (!scheduled) return;
 
     suppressDeactivateRevert = true;
     uninstallTrace('quit.request');

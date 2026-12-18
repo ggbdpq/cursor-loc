@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { EventEmitter } from 'node:events';
+import fc from 'fast-check';
 
 const mockSpawn = vi.fn().mockReturnValue({ unref: vi.fn() });
 const mockWriteFileSync = vi.fn();
@@ -63,14 +64,28 @@ describe('scheduleRestartOnQuit（卸载路径，explorer 转发看门狗）', (
     expect(writes.some((p) => p.endsWith('.bat'))).toBe(true);
   });
 
-  it('BAT 内容不含 schtasks（转发路径无需任务计划）且含轮询与强杀兜底', () => {
+  it('BAT 内容不含 schtasks（转发路径无需任务计划）且含轮询与超时安全退出', () => {
     scheduleRestartOnQuit('D:\\DevTools\\AI\\SpaceX\\Cursor');
     const batWrite = mockWriteFileSync.mock.calls.find((c) => String(c[0]).endsWith('.bat'));
     const content = String(batWrite?.[1]);
-    expect(content).toContain('taskkill.exe /F /IM Cursor.exe');
+    expect(content).not.toContain('taskkill');
     expect(content).toContain(':waitloop');
     expect(content).toContain('start ""');
     expect(content.includes('schtasks')).toBe(false);
+  });
+
+  it('877c1da：macOS 应用路径作为独立参数传递，不展开特殊字符，超时不强杀', async () => {
+    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+    await fc.assert(fc.asyncProperty(fc.constantFrom('空 格', '$HOME', '"', '`id`'), async segment => {
+      const bundle = '/Applications/' + segment + '/Cursor.app';
+      Object.defineProperty(process, 'execPath', { value: bundle + '/Contents/MacOS/Cursor', configurable: true });
+      expect(await scheduleRestartOnQuit(undefined)).toBe(true);
+      const [cmd, args] = mockSpawn.mock.calls.at(-1)!;
+      expect(cmd).toBe('/bin/sh');
+      expect(args.at(-1)).toBe(bundle);
+      expect(args[1]).toContain('open "$1"');
+      expect(args[1]).not.toContain('pkill');
+    }), { numRuns: 10 });
   });
 
   it('exe 不可定位 → 返回 false 且不 spawn', async () => {

@@ -50,17 +50,25 @@ function main() {
 
   const globalKeys = new Map();
   const errors = [];
+  const dropdown = 'settings/dropdown-options.i18n.json';
+  if (!files.some(file => file.rel === dropdown)) errors.push('缺少 ' + dropdown);
   let total = 0;
 
   for (const { rel, full } of files) {
     const data = JSON.parse(fs.readFileSync(full, 'utf-8'));
     const replacements = data.replacements ?? [];
+    if (rel === dropdown && !replacements.length) errors.push('下拉选项不能为空');
     const localKeys = new Set();
 
     for (let i = 0; i < replacements.length; i++) {
       const item = replacements[i];
       total++;
       errors.push(...validateReplacement(item, rel, i));
+      if (rel === dropdown && item.searchType === 'exact' &&
+          !['Sync', 'Delete Index'].includes(item.originalText) &&
+          !String(item.changeText).endsWith(`(${item.originalText})`)) {
+        errors.push(`${rel}[${i}]: 下拉选项需保留英文原文 (${item.originalText})`);
+      }
 
       const key = `${item.searchType}:${item.originalText}:${item.flags ?? ''}`;
       if (localKeys.has(key)) {
