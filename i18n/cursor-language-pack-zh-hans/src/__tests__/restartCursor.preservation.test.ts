@@ -435,13 +435,13 @@ describe('Preservation Property: 非重启调度路径行为不变', () => {
 
   /**
    * Property 2.6: Batch script content generation produces valid batch syntax
-   * containing polling (轮询), taskkill, and explorer retry logic.
+   * containing polling (轮询), safe timeout, and explorer retry logic.
    * Tested indirectly through coldRestartCursor which calls scheduleHiddenRestart
    * and writes the batch script via fs.writeFileSync.
    *
    * **Validates: Requirements 3.5**
    */
-  it('Property 2.6: batch script contains valid structure (轮询、taskkill、explorer 重试逻辑)', async () => {
+  it('Property 2.6: batch script contains valid structure (轮询、安全退出、explorer 重试逻辑)', async () => {
     await fc.assert(
       fc.asyncProperty(installRootArb, async (installRoot) => {
         vi.clearAllMocks();
@@ -484,8 +484,8 @@ describe('Preservation Property: 非重启调度路径行为不变', () => {
         // Must have polling loop (轮询)
         expect(content).toContain(':waitloop');
         expect(content).toContain('tasklist.exe');
-        // Must have taskkill (强制终止)
-        expect(content).toContain('taskkill.exe /F /IM Cursor.exe');
+        // 禁止按进程名强杀其他实例
+        expect(content).not.toContain('taskkill');
         // Must have PowerShell fallback launch
         expect(content).toContain('Start-Process');
         // Must have start command to launch
@@ -496,8 +496,8 @@ describe('Preservation Property: 非重启调度路径行为不变', () => {
         expect(content).toContain('del "%~f0"');
         // Must have log function
         expect(content).toContain(':log');
-        // Must have force kill label
-        expect(content).toContain(':forcekill');
+        // Timeout must skip launch
+        expect(content).toContain('goto cleanup');
         // Must have gone label
         expect(content).toContain(':gone');
 

@@ -5,45 +5,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-/** 单次补丁操作的统一返回结构。 */
-export interface PatchOperationResult {
-  ok: boolean;
-  lines: string[];
-  error?: string;
-  versionMismatch?: { tested: string; current: string };
-  patchInstalled?: boolean;
-  patchStale?: boolean;
-  /** 目标 Cursor 实例的版本号（apply/status 可用时返回）。 */
-  currentVersion?: string;
-}
-
-interface Replacement {
-  originalText: string;
-  changeText: string;
-  searchType: 'exact' | 'partial' | 'regex';
-  flags?: string;
-}
-
-interface ReplacementsBundle {
-  locale: string;
-  meta?: { testedCursorVersion?: string; lastUpdated?: string };
-  replacements: Replacement[];
-}
-
-let corePromise: Promise<{
-  applyPatch: (options: {
-    installRoot?: string;
-    replacements: readonly Replacement[];
-    meta?: { testedCursorVersion?: string };
-  }) => Promise<PatchOperationResult>;
-  revertPatch: (installRoot?: string) => Promise<PatchOperationResult>;
-  getPatchStatus: (
-    installRoot: string | undefined,
-    replacementCount: number,
-    testedVersion?: string,
-  ) => Promise<PatchOperationResult>;
-  runDoctor: (installRoot?: string) => Promise<PatchOperationResult>;
-}> | undefined;
+type Core = typeof import('@cursor-loc/patch-core', { with: { 'resolution-mode': 'import' } });
+type ReplacementsBundle = Parameters<Core['applyPatch']>[0];
+let corePromise: Promise<Core> | undefined;
 
 const generatedDir = path.join(__dirname, '..', 'generated');
 const bundlePath = path.join(generatedDir, 'replacements.bundle.json');
@@ -88,53 +52,37 @@ export function isBundleReady(): boolean {
   return fs.existsSync(bundlePath);
 }
 
-/** @deprecated 兼容旧调用方，等价于 isBundleReady */
-export function isVendorReady(): boolean {
-  return isBundleReady();
-}
-
-/**
- * 规范化扩展传入的安装根路径。
- *
- * @param installRoot 用户配置或自动检测得到的目录。
- * @returns 非空路径，或 undefined 表示交给 patch-core 自动检测。
- */
-function resolveInstallRoot(installRoot?: string): string | undefined {
-  const trimmed = installRoot?.trim();
-  return trimmed || undefined;
-}
-
 export async function isPatchInstalled(installRoot?: string): Promise<boolean> {
   const result = await runStatus(installRoot);
-  return result.patchInstalled === true;
+  return !!(result.patchInstalled || result.patchPartial);
 }
 
-export async function runDoctor(installRoot?: string): Promise<PatchOperationResult> {
+export async function runDoctor(installRoot?: string) {
   const core = await loadCore();
-  return core.runDoctor(resolveInstallRoot(installRoot));
+  return core.runDoctor(installRoot);
 }
 
-export async function runApply(installRoot?: string): Promise<PatchOperationResult> {
+export async function runApply(installRoot?: string) {
   const core = await loadCore();
   const bundle = loadBundle();
   return core.applyPatch({
-    installRoot: resolveInstallRoot(installRoot),
+    installRoot: installRoot,
     replacements: bundle.replacements,
     meta: bundle.meta,
   });
 }
 
-export async function runRevert(installRoot?: string): Promise<PatchOperationResult> {
+export async function runRevert(installRoot?: string) {
   const core = await loadCore();
-  return core.revertPatch(resolveInstallRoot(installRoot));
+  return core.revertPatch(installRoot);
 }
 
-export async function runStatus(installRoot?: string): Promise<PatchOperationResult> {
+export async function runStatus(installRoot?: string) {
   const core = await loadCore();
   const bundle = loadBundle();
   return core.getPatchStatus(
-    resolveInstallRoot(installRoot),
-    bundle.replacements.length,
+    installRoot,
+    bundle.replacements,
     bundle.meta?.testedCursorVersion,
   );
 }

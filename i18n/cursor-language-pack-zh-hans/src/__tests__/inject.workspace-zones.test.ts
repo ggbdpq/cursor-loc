@@ -10,6 +10,8 @@
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { runInNewContext } from 'node:vm';
+import fc from 'fast-check';
 
 // 扩展编译为 CommonJS（tsc 禁用 import.meta），vitest 的 cwd 即本扩展根目录
 const assetPath = join(
@@ -25,6 +27,36 @@ const assetPath = join(
 
 describe('cursor.inject.js 工作区禁区', () => {
   const source = readFileSync(assetPath, 'utf-8');
+
+  it('任意精确词条在增量新增和改写时遵守禁区，不重扫父树', () => {
+    const { replacements } = JSON.parse(readFileSync('generated/replacements.bundle.json', 'utf8'));
+    const exact = replacements.filter((r: { searchType: string }) => r.searchType === 'exact');
+    let notify!: (records: unknown[]) => void;
+    let flush!: () => void;
+    runInNewContext(source.replace("'${replacementsArray}'", () => JSON.stringify(replacements)), {
+      window: {}, document: { body: {}, querySelectorAll: () => [] },
+      Node: { TEXT_NODE: 3, ELEMENT_NODE: 1 }, NodeFilter: { FILTER_ACCEPT: 1, FILTER_REJECT: 2 },
+      MutationObserver: class {
+        constructor(callback: typeof notify) { notify = callback; }
+        observe() {}
+      },
+      requestAnimationFrame(callback: typeof flush) { flush = callback; },
+    });
+    fc.assert(fc.property(fc.integer({ min: 0, max: exact.length - 1 }), fc.boolean(), (i, blocked) => {
+      const { originalText, changeText } = exact[i];
+      const parent = { nodeType: 1, isConnected: true, closest: () => blocked };
+      const node = { nodeType: 3, isConnected: true, parentElement: parent, data: originalText };
+      for (const record of [
+        { type: 'childList', target: parent, addedNodes: [node] },
+        { type: 'characterData', target: node },
+      ]) {
+        node.data = originalText;
+        notify([record]);
+        flush();
+        expect(node.data).toBe(blocked ? originalText : changeText);
+      }
+    }));
+  });
 
   it('声明禁区选择器，覆盖编辑器代码与文件树', () => {
     expect(source).toContain("'.view-lines'");

@@ -93,15 +93,13 @@ function executeCommandWithTimeout(command: string, ms: number): Promise<boolean
   });
 }
 
-function formatSchtasksStartTime(minutesFromNow: number): string {
-  const date = new Date(Date.now() + minutesFromNow * 60_000);
+function formatSchtasksStartTime(date: Date): string {
   const hours = String(date.getHours()).padStart(2, '0');
   const minutes = String(date.getMinutes()).padStart(2, '0');
   return `${hours}:${minutes}`;
 }
 
-function formatSchtasksStartDate(): string {
-  const date = new Date();
+function formatSchtasksStartDate(date: Date): string {
   const year = date.getFullYear();
   const month = String(date.getMonth() + 1).padStart(2, '0');
   const day = String(date.getDate()).padStart(2, '0');
@@ -113,10 +111,23 @@ function escapeBatchPath(value: string): string {
   return value.replace(/"/g, '""');
 }
 
-/** 将路径写入 VBS 双引号字符串时的转义。 */
-function escapeVbsPath(value: string): string {
-  return value.replace(/"/g, '""');
-}
+// 不按进程名强杀。退出被取消或另一个实例仍在运行时放弃重启。
+const sys32 = 'C:\\Windows\\System32';
+const waitAndLaunch = [
+  'set /a attempts=0',
+  ':waitloop',
+  `${sys32}\\tasklist.exe /FI "IMAGENAME eq Cursor.exe" /NH 2>nul | ${sys32}\\find.exe /i "Cursor.exe" >nul`,
+  'if errorlevel 1 goto gone',
+  'set /a attempts+=1',
+  'if !attempts! geq 20 goto cleanup',
+  `${sys32}\\timeout.exe /t 1 /nobreak >nul 2>&1`,
+  'goto waitloop',
+  '',
+  ':gone',
+  'call :log "cursor exited, launching"',
+  'cd /d "%CURSOR_DIR%"',
+  'start "" "%CURSOR_EXE%"',
+];
 
 /**
  * 生成看门狗批处理 + VBS 启动器，并通过 schtasks 调度（脱离 Cursor Job Object）。
@@ -138,7 +149,6 @@ async function scheduleHiddenRestart(exe: string): Promise<boolean> {
   const batchTask = escapeBatchPath(taskName);
   const batchVbs = escapeBatchPath(vbsPath);
 
-  const sys32 = 'C:\\Windows\\System32';
   const batchContent = [
     '@echo off',
     'setlocal EnableDelayedExpansion',
@@ -152,32 +162,16 @@ async function scheduleHiddenRestart(exe: string): Promise<boolean> {
     '',
     `${sys32}\\timeout.exe /t 2 /nobreak >nul 2>&1`,
     '',
-    'set /a attempts=0',
-    ':waitloop',
-    `${sys32}\\tasklist.exe /FI "IMAGENAME eq Cursor.exe" /NH 2>nul | ${sys32}\\find.exe /i "Cursor.exe" >nul`,
-    'if errorlevel 1 goto gone',
-    'set /a attempts+=1',
-    'if !attempts! geq 20 goto forcekill',
-    `${sys32}\\timeout.exe /t 1 /nobreak >nul 2>&1`,
-    'goto waitloop',
-    '',
-    ':forcekill',
-    'call :log "timeout 20s: force kill leftover Cursor.exe"',
-    `${sys32}\\taskkill.exe /F /IM Cursor.exe /T >nul 2>&1`,
-    `${sys32}\\timeout.exe /t 2 /nobreak >nul 2>&1`,
-    '',
-    ':gone',
-    'call :log "cursor exited, launching"',
-    'cd /d "%CURSOR_DIR%"',
-    'start "" "%CURSOR_EXE%"',
+    ...waitAndLaunch,
     `${sys32}\\timeout.exe /t 3 /nobreak >nul 2>&1`,
     `${sys32}\\tasklist.exe /FI "IMAGENAME eq Cursor.exe" /NH 2>nul | ${sys32}\\find.exe /i "Cursor.exe" >nul`,
     'if not errorlevel 1 goto launchok',
     'call :log "start failed, retry via PowerShell Start-Process"',
-    `${sys32}\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -WindowStyle Hidden -Command "Start-Process -LiteralPath '%CURSOR_EXE%'"`,
+    `${sys32}\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -WindowStyle Hidden -Command "Start-Process -FilePath $env:CURSOR_EXE"`,
     `${sys32}\\timeout.exe /t 3 /nobreak >nul 2>&1`,
     ':launchok',
     'call :log "launch OK"',
+    ':cleanup',
     '',
     `${sys32}\\schtasks.exe /delete /tn "%TASK_NAME%" /f >nul 2>&1`,
     'del "%VBS_PATH%" >nul 2>&1',
@@ -191,7 +185,7 @@ async function scheduleHiddenRestart(exe: string): Promise<boolean> {
 
   const vbsContent = [
     'Set shell = CreateObject("WScript.Shell")',
-    `shell.Run "cmd /c ""${escapeVbsPath(scriptPath)}""", 0, False`,
+    `shell.Run "cmd /c ""${escapeBatchPath(scriptPath)}""", 0, False`,
   ].join('\r\n');
 
   fs.writeFileSync(scriptPath, batchContent, 'utf8');
@@ -201,8 +195,9 @@ async function scheduleHiddenRestart(exe: string): Promise<boolean> {
   logLine(`[restart] 看门狗日志: ${logPath}`);
 
   const taskCommand = `wscript.exe //B "${vbsPath}"`;
-  const startTime = formatSchtasksStartTime(1);
-  const startDate = formatSchtasksStartDate();
+  const start = new Date(Date.now() + 60_000);
+  const startTime = formatSchtasksStartTime(start);
+  const startDate = formatSchtasksStartDate(start);
 
   try {
     logLine(`[restart] 创建 schtasks 任务: ${taskName}`);
@@ -241,48 +236,31 @@ async function scheduleHiddenRestart(exe: string): Promise<boolean> {
 }
 
 /**
- * macOS 冷重启看门狗：等 Cursor 退出（最多 20 秒后强杀）再 `open` 拉起新实例。
+ * macOS 冷重启看门狗：等 Cursor 退出（最多等 20 秒，超时退出）再 `open` 拉起新实例。
  *
  * detached + unref 的 POSIX 子进程不受父进程退出影响，无需 schtasks 绕行。
  */
 async function scheduleMacRestart(bundlePath: string): Promise<boolean> {
-  const stamp = `${Date.now()}`;
-  const scriptPath = path.join(os.tmpdir(), `cursor-zh-restart-${stamp}.sh`);
-  const logPath = path.join(os.tmpdir(), `cursor-zh-restart-${stamp}.log`);
-  const q = (value: string): string => value.replace(/"/g, '\\"');
-
+  // 路径作为位置参数传入，空格与 shell 特殊字符都按字面量处理。
   const script = [
-    'sleep 2',
     'i=0',
-    'while [ $i -lt 20 ]; do',
-    '  pgrep -x Cursor >/dev/null 2>&1 || break',
+    'while pgrep -x Cursor >/dev/null 2>&1; do',
+    '  [ "$i" -lt 20 ] || exit 1',
     '  sleep 1',
     '  i=$((i+1))',
     'done',
-    'if pgrep -x Cursor >/dev/null 2>&1; then',
-    `  echo ` +
-      `"[$(date '+%H:%M:%S')] force kill" >> "${q(logPath)}"`,
-    '  pkill -f "Cursor.app/Contents/MacOS/Cursor" 2>/dev/null',
-    '  sleep 2',
-    'fi',
-    `echo "[$(date '+%H:%M:%S')] launching" >> "${q(logPath)}"`,
-    `open "${q(bundlePath)}"`,
-    'sleep 3',
-    `pgrep -x Cursor >/dev/null 2>&1 && echo "[$(date '+%H:%M:%S')] launch OK" >> "${q(logPath)}" || echo "[$(date '+%H:%M:%S')] launch FAILED" >> "${q(logPath)}"`,
-    `rm -f "${q(scriptPath)}"`,
+    'exec open "$1"',
   ].join('\n');
-
-  fs.writeFileSync(scriptPath, script, 'utf8');
-  logLine(`[restart] 已生成 macOS 看门狗脚本: ${scriptPath}`);
-  logLine(`[restart] 看门狗日志: ${logPath}`);
-
   try {
-    const child = spawn('/bin/sh', [scriptPath], { detached: true, stdio: 'ignore' });
-    child.unref();
-    logLine('[restart] macOS 看门狗已独立于 Cursor 进程树运行。');
-    return true;
-  } catch (err: unknown) {
-    logLine(`[restart] 看门狗启动失败: ${err instanceof Error ? err.message : String(err)}`);
+    const child = spawn('/bin/sh', ['-c', script, 'cursor-zh', bundlePath], { detached: true, stdio: 'ignore' });
+    return await new Promise<boolean>(resolve => {
+      child.once('error', () => resolve(false));
+      child.once('spawn', () => {
+        child.unref();
+        resolve(true);
+      });
+    });
+  } catch {
     return false;
   }
 }
@@ -295,7 +273,6 @@ export async function scheduleDetachedRestartOnQuit(exe: string): Promise<boolea
   const logPath = path.join(os.tmpdir(), `cursor-zh-quitwatch-${stamp}.log`);
   const cursorDir = path.dirname(exe);
 
-  const sys32 = 'C:\\Windows\\System32';
   const batchContent = [
     '@echo off',
     'setlocal EnableDelayedExpansion',
@@ -305,25 +282,9 @@ export async function scheduleDetachedRestartOnQuit(exe: string): Promise<boolea
     'call :log "quit watchdog start"',
     `${sys32}\\timeout.exe /t 2 /nobreak >nul 2>&1`,
     '',
-    'set /a attempts=0',
-    ':waitloop',
-    `${sys32}\\tasklist.exe /FI "IMAGENAME eq Cursor.exe" /NH 2>nul | ${sys32}\\find.exe /i "Cursor.exe" >nul`,
-    'if errorlevel 1 goto gone',
-    'set /a attempts+=1',
-    'if !attempts! geq 20 goto forcekill',
-    `${sys32}\\timeout.exe /t 1 /nobreak >nul 2>&1`,
-    'goto waitloop',
-    '',
-    ':forcekill',
-    'call :log "timeout 20s: force kill leftover Cursor.exe"',
-    `${sys32}\\taskkill.exe /F /IM Cursor.exe /T >nul 2>&1`,
-    `${sys32}\\timeout.exe /t 2 /nobreak >nul 2>&1`,
-    '',
-    ':gone',
-    'call :log "cursor exited, launching"',
-    'cd /d "%CURSOR_DIR%"',
-    'start "" "%CURSOR_EXE%"',
+    ...waitAndLaunch,
     'call :log "relaunch issued"',
+    ':cleanup',
     `del "${escapeBatchPath(vbsPath)}" >nul 2>&1`,
     'del "%~f0" >nul 2>&1',
     'exit /b 0',
@@ -335,7 +296,7 @@ export async function scheduleDetachedRestartOnQuit(exe: string): Promise<boolea
 
   const vbsContent = [
     'Set shell = CreateObject("WScript.Shell")',
-    `shell.Run "cmd /c ""${escapeVbsPath(scriptPath)}""", 0, False`,
+    `shell.Run "cmd /c ""${escapeBatchPath(scriptPath)}""", 0, False`,
   ].join('\r\n');
 
   fs.writeFileSync(scriptPath, batchContent, 'utf8');
@@ -394,7 +355,7 @@ export async function scheduleRestartOnQuit(installRoot: string | undefined): Pr
  * 冷启动 Cursor：schtasks 看门狗负责「关旧开新」，扩展侧仅尽力触发 quit。
  *
  * Cursor 自带重启 ≠ workbench 命令，而是 Electron 内部 relaunch；扩展无权调用。
- * quit 在 Cursor 中常超时/no-op 属预期，看门狗会在 20 秒后 taskkill 并拉起新实例。
+ * quit 在 Cursor 中常超时/no-op 属预期，看门狗等待 20 秒，超时放弃重启。
  */
 export async function coldRestartCursor(installRoot: string | undefined): Promise<boolean> {
   if (process.platform === 'darwin') {
@@ -449,6 +410,6 @@ export async function coldRestartCursor(installRoot: string | undefined): Promis
   logLine('[restart] 尝试 workbench.action.quit（Cursor 无内置 restart 命令，由看门狗兜底）。');
   await executeCommandWithTimeout('workbench.action.quit', 3000);
 
-  logLine('[restart] 若 Cursor 未立即关闭，看门狗将在最多 20 秒内强制结束并重新启动。');
+  logLine('[restart] 若 Cursor 在 20 秒内未关闭，将放弃自动重启，请手动重启。');
   return true;
 }

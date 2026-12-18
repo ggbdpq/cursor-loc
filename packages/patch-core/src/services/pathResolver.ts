@@ -151,7 +151,7 @@ export function checkWriteAccess(appRoot: string): { writable: boolean; error?: 
   const testFile = join(workbenchDir, '.cursor-zh-write-test');
 
   try {
-    writeFileSync(testFile, 'test', 'utf-8');
+    writeFileSync(testFile, 'test', { flag: 'wx' });
     unlinkSync(testFile);
     return { writable: true };
   } catch (err) {

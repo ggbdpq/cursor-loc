@@ -16,6 +16,7 @@ import { describe, it, expect, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import fc from 'fast-check';
 
 vi.mock('vscode', () => ({
   window: {
@@ -47,6 +48,26 @@ function writeManifest(dir: string, ids: string[]): string {
 }
 
 describe('isExtensionUninstalled（读 ~/.cursor/extensions/extensions.json）', () => {
+  it('旧版本、同前缀扩展和 false 标记均不能触发卸载', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-zh-detect-'));
+    try {
+      const manifest = path.join(dir, 'extensions.json');
+      const obsolete = path.join(dir, '.obsolete');
+      fc.assert(fc.property(fc.nat(), n => {
+        const version = '1.0.' + n;
+        fs.writeFileSync(manifest, JSON.stringify([{ identifier: { id: ID }, version }]));
+        for (const [key, flag] of [
+          [ID + '-0.0.' + n, true], [ID + '-extra-' + version, true], [ID + '-' + version, false],
+          [ID + '-' + version, true],
+        ] as const) {
+          fs.writeFileSync(obsolete, JSON.stringify({ [key]: flag }));
+          expect(isExtensionUninstalled(manifest, obsolete)).toBe(flag && key === ID + '-' + version);
+        }
+      }), { numRuns: 10 });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
   it('清单不含本扩展 → 已卸载', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-zh-detect-'));
     const manifestPath = writeManifest(dir, ['ms-ceintl.vscode-language-pack-zh-hans']);

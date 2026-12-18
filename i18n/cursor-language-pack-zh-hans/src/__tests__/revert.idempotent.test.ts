@@ -12,6 +12,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { readdirSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import fc from 'fast-check';
+import { createHash } from 'node:crypto';
 
 // patch-core dist 为 ESM 而本扩展编译为 CJS，须动态 import（tsc TS1479）
 let revertPatch: (installRoot?: string) => Promise<{ ok: boolean; lines: string[] }>;
@@ -24,6 +26,58 @@ const ORIGINAL_LOADER = 'await import(new URL(`${t}.js`,m).href)';
 const TRANSLATED_LOADER = 'await import(new URL(`${t}_translated.js`,m).href)';
 const ORIGINAL_MAIN = './out/main.js';
 const CHECKSUM_KEY = 'vs/code/electron-sandbox/workbench/workbench.js';
+
+it('升级后直接恢复不得覆盖新版文件', async () => {
+  await fc.assert(fc.asyncProperty(fc.nat(), async n => {
+    const root = makePatchedFixture({ withBackups: true });
+    try {
+      const app = join(root, 'resources/app');
+      const files = new Map([
+        ['package.json', JSON.stringify({ version: '4.' + n, main: ORIGINAL_MAIN })],
+        ['product.json', JSON.stringify({ version: '4.' + n, checksums: { [CHECKSUM_KEY]: String(n) } })],
+        ['out/' + CHECKSUM_KEY, ORIGINAL_LOADER + '//' + n],
+      ]);
+      for (const [file, data] of files) writeFileSync(join(app, file), data);
+      expect((await revertPatch(root)).ok).toBe(true);
+      for (const [file, data] of files) expect(readFileSync(join(app, file), 'utf8')).toBe(data);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }), { numRuns: 10 });
+});
+
+it('压缩变量、特殊替换符、重复应用均可逆，双窗口副本完整且启动器校验和一致', async () => {
+  const { applyPatch, getPatchStatus } = await import('../../../../packages/patch-core/dist/index.js');
+  const identifier = fc.constantFrom('t', 'esModule', 'baseUrl', '$a', '_1');
+  await fc.assert(fc.asyncProperty(identifier, identifier, fc.constantFrom('$&', '$$', "$'", '$`'), async (a,b,value) => {
+    const root = makeCleanFixture();
+    try {
+      const app = join(root, 'resources/app');
+      writeFileSync(join(app, 'out/' + CHECKSUM_KEY), ORIGINAL_LOADER.replace('{t}', '{'+a+'}').replace(',m)', ','+b+')'));
+      writeFileSync(join(app, 'out/vs/workbench/workbench.glass.main.js'), 'GLASS;');
+      const before = snapshot(root);
+      const replacements = [{ originalText: 'Test', changeText: value, searchType: 'exact' as const }];
+      for (let i = 0; i < 2; i++) {
+        expect((await applyPatch({ installRoot: root, replacements })).ok).toBe(true);
+        expect((await getPatchStatus(root, 1)).patchInstalled).toBe(true);
+        expect((await getPatchStatus(root, replacements)).patchStale).toBe(false);
+        expect((await getPatchStatus(root, [{ ...replacements[0], changeText: value + '变更' }])).patchStale).toBe(true);
+        const hash = createHash('sha256').update(readFileSync(join(app, 'out', CHECKSUM_KEY))).digest('base64').replace(/=+$/, '');
+        expect(JSON.parse(readFileSync(join(app, 'product.json'), 'utf8')).checksums[CHECKSUM_KEY]).toBe(hash);
+        for (const target of ['desktop', 'glass']) {
+          const copy = readFileSync(join(app, 'out/vs/workbench/workbench.' + target + '.main_translated.js'), 'utf8');
+          expect(copy).toContain(JSON.stringify(replacements));
+        }
+      }
+      rmSync(join(app, 'out/vs/workbench/workbench.glass.main_translated.js'));
+      expect((await getPatchStatus(root, 1)).patchPartial).toBe(true);
+      expect((await revertPatch(root)).ok).toBe(true);
+      expect(snapshot(root)).toEqual(before);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }), { numRuns: 16, seed: 42 });
+});
 
 /** 原始（未打补丁）的安装目录内容。 */
 function originalFiles() {
@@ -119,6 +173,35 @@ function snapshot(dir: string): Map<string, string> {
 }
 
 describe('revert 恢复入口契约（临时目录副本）', () => {
+  it('2469446：无法识别启动器时，失败回滚与再次恢复均不改变原始目录', async () => {
+    const { applyPatch } = await import('../../../../packages/patch-core/dist/index.js');
+    await fc.assert(fc.asyncProperty(fc.string(), async suffix => {
+      const root = makeCleanFixture();
+      try {
+        writeFileSync(join(root, 'resources/app/out', CHECKSUM_KEY), 'unknown:' + encodeURIComponent(suffix));
+        const before = snapshot(root);
+        const result = await applyPatch({ installRoot: root, replacements: [] });
+        expect(result.ok).toBe(false);
+        expect(result.error).toContain('无法识别启动入口');
+        expect(snapshot(root)).toEqual(before);
+        expect((await revertPatch(root)).ok).toBe(true);
+        expect(snapshot(root)).toEqual(before);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }), { numRuns: 10 });
+  });
+  it('原入口完全丢失时保留仍被引用的拦截器和副本', async () => {
+    const root = makePatchedFixture({ withBackups: false });
+    try {
+      writeFileSync(join(root, 'resources/app/package.json'), JSON.stringify({ main: './out/cursorTranslatorMain.js' }));
+      const before = snapshot(root);
+      expect((await revertPatch(root)).ok).toBe(false);
+      expect(snapshot(root)).toEqual(before);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
   it('已打补丁 → 恢复原入口并删除全部补丁文件', async () => {
     const root = makePatchedFixture({ withBackups: true });
     try {

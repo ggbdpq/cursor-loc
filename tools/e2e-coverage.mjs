@@ -15,8 +15,8 @@
  * ponytail 局限：只采样可见文本（含 open Shadow DOM）；base VS Code 的英文会
  * 出现在清单里（MS 语言包负责），人工核对时跳过。
  */
-import { spawn, execSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -24,8 +24,6 @@ import { resolveCursorInstallPath } from '../packages/patch-core/dist/index.js';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const OUT_DIR = join(ROOT, 'tools', 'output');
-const PORT = 9223;
-const PROFILE = join(tmpdir(), 'cursor-zh-e2e-profile');
 const POLL_MS = 1500;
 
 if (typeof WebSocket === 'undefined') {
@@ -64,23 +62,14 @@ const normalize = (t) =>
   t.replace(/\u00a0/g, ' ').replace(/[\u2019\u2018]/g, "'").replace(/[\u201c\u201d]/g, '"').trim();
 
 // ── 启动隔离实例 ──
-// 先清理上次运行可能残留的孤儿实例（同 profile，避免端口/单例冲突）
-try {
-  const wmic =
-    process.platform === 'win32'
-      ? execSync(
-          `powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \\"Name='Cursor.exe'\\" | Where-Object { $_.CommandLine -like '*cursor-zh-e2e-profile*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"`,
-          { stdio: 'ignore' },
-        )
-      : execSync(`pkill -f "cursor-zh-e2e-profile"`, { stdio: 'ignore' });
-} catch { /* 无残留 */ }
+const PROFILE = mkdtempSync(join(tmpdir(), 'cursor-zh-e2e-'));
 console.log(`启动隔离 Cursor 实例（profile: ${PROFILE}）…`);
 const child = spawn(
   exe,
   [
     '--user-data-dir=' + PROFILE,
-    `--remote-debugging-port=${PORT}`,
-    '--remote-allow-origins=*',
+    '--remote-debugging-port=0',
+    '--extensions-dir=' + join(PROFILE, 'extensions'),
     '--no-first-run',
   ],
   { stdio: 'ignore' },
@@ -103,21 +92,15 @@ function isSkippable(t) {
   return false;
 }
 
-function finish() {
+function finish(code = 0) {
   if (finished) return;
   finished = true;
   for (const { ws } of conns.values()) {
     try { ws.close(); } catch { /* 忽略 */ }
   }
-  writeReport();
-  try {
-    if (process.platform === 'win32') {
-      execSync(`taskkill /PID ${child.pid} /T /F`, { stdio: 'ignore' });
-    } else {
-      process.kill(-child.pid, 'SIGTERM');
-    }
-  } catch { /* 实例可能已退出 */ }
-  process.exit(0);
+  if (child.exitCode === null) child.kill();
+  if (!code) writeReport();
+  process.exit(code);
 }
 
 function writeReport() {
@@ -235,16 +218,19 @@ async function connect(target) {
       ws.send(JSON.stringify({ id: myId, method: 'Runtime.evaluate', params: { expression, returnByValue: true } }));
     });
   const conn = { ws, send, evaluate };
-  conns.set(target.url, conn);
+  ws.onclose = () => conns.delete(target.id);
+  conns.set(target.id, conn);
   console.log(`已连接: ${target.url.split('/').pop()}`);
   return conn;
 }
 
 async function refreshTargets() {
   try {
+    const PORT = Number(readFileSync(join(PROFILE, 'DevToolsActivePort'), 'utf8').split('\n')[0]);
+    if (!PORT) return;
     const list = await (await fetch(`http://127.0.0.1:${PORT}/json/list`)).json();
     for (const target of list.filter((t) => t.type === 'page')) {
-      if (!conns.has(target.url)) {
+      if (!conns.has(target.id)) {
         try {
           await connect(target);
         } catch { /* target 可能瞬时不可用 */ }
@@ -255,6 +241,7 @@ async function refreshTargets() {
 
 async function main() {
   for (let i = 0; i < 30; i++) {
+    if (child.exitCode !== null) throw new Error('隔离实例已退出');
     await refreshTargets();
     if (conns.size > 0) break;
     await new Promise((r) => setTimeout(r, 1000));
@@ -321,5 +308,5 @@ try {
   await main();
 } catch (err) {
   console.error('验收失败:', err instanceof Error ? err.message : err);
-  finish();
+  finish(1);
 }
